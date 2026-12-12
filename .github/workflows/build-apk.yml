@@ -70,8 +70,8 @@ jobs:
                   applicationId = "com.netpulse.app"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 4
-                  versionName = "1.0.3"
+                  versionCode = 5
+                  versionName = "1.0.4"
               }
               buildTypes {
                   release {
@@ -287,6 +287,8 @@ jobs:
                       .putString("date", today)
                       .putLong("wifiBytes", wifiToday)
                       .putLong("mobileBytes", mobToday)
+                      .putLong("wifi_$today", wifiToday)
+                      .putLong("mob_$today", mobToday)
                       .apply()
 
                   val rxRate = dRx / dt
@@ -393,9 +395,11 @@ jobs:
           import android.annotation.SuppressLint
           import android.app.AlertDialog
           import android.app.AppOpsManager
+          import android.app.usage.NetworkStatsManager
           import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
+          import android.net.ConnectivityManager
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
@@ -408,19 +412,28 @@ jobs:
           import androidx.appcompat.app.AppCompatActivity
           import androidx.core.app.ActivityCompat
           import androidx.core.content.ContextCompat
+          import org.json.JSONArray
           import org.json.JSONObject
           import java.net.HttpURLConnection
           import java.net.URL
+          import java.text.SimpleDateFormat
+          import java.util.Calendar
+          import java.util.Locale
 
           class MainActivity : AppCompatActivity() {
               private lateinit var webView: WebView
               private val handler = Handler(Looper.getMainLooper())
+              private var historyJsonCache: String? = null
+
               private val syncRunnable = object : Runnable {
                   override fun run() {
                       val prefs = getSharedPreferences("netpulse_daily_usage", Context.MODE_PRIVATE)
                       val wifi = prefs.getLong("wifiBytes", 0L)
                       val mob = prefs.getLong("mobileBytes", 0L)
                       webView.evaluateJavascript("window.updateAndroidDailyUsage && window.updateAndroidDailyUsage($wifi, $mob);", null)
+                      historyJsonCache?.let { json ->
+                          webView.evaluateJavascript("window.updateAndroidDailyHistory && window.updateAndroidDailyHistory($json);", null)
+                      }
                       handler.postDelayed(this, 1000)
                   }
               }
@@ -434,6 +447,54 @@ jobs:
                       appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
                   }
                   return mode == AppOpsManager.MODE_ALLOWED
+              }
+
+              private fun load30DayHistory() {
+                  Thread {
+                      try {
+                          val arr = JSONArray()
+                          val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+                          val prefs = getSharedPreferences("netpulse_daily_usage", Context.MODE_PRIVATE)
+                          val canQuery = hasUsageAccess()
+                          val nsm = if (canQuery) getSystemService(Context.NETWORK_STATS_SERVICE) as NetworkStatsManager else null
+
+                          for (i in 0 until 30) {
+                              val startCal = Calendar.getInstance().apply {
+                                  add(Calendar.DAY_OF_YEAR, -i)
+                                  set(Calendar.HOUR_OF_DAY, 0)
+                                  set(Calendar.MINUTE, 0)
+                                  set(Calendar.SECOND, 0)
+                                  set(Calendar.MILLISECOND, 0)
+                              }
+                              val startMs = startCal.timeInMillis
+                              val endMs = if (i == 0) System.currentTimeMillis() else startMs + 86_400_000L - 1L
+                              val dateKey = sdf.format(startCal.time)
+
+                              var wifiBytes = prefs.getLong("wifi_$dateKey", 0L)
+                              var mobBytes = prefs.getLong("mob_$dateKey", 0L)
+
+                              if (nsm != null) {
+                                  try {
+                                      @Suppress("DEPRECATION")
+                                      val mobBucket = nsm.querySummaryForDevice(ConnectivityManager.TYPE_MOBILE, null, startMs, endMs)
+                                      @Suppress("DEPRECATION")
+                                      val wifiBucket = nsm.querySummaryForDevice(ConnectivityManager.TYPE_WIFI, "", startMs, endMs)
+                                      mobBytes = ((mobBucket?.rxBytes ?: 0L) + (mobBucket?.txBytes ?: 0L)).coerceAtLeast(0L)
+                                      wifiBytes = ((wifiBucket?.rxBytes ?: 0L) + (wifiBucket?.txBytes ?: 0L)).coerceAtLeast(0L)
+                                  } catch (_: Exception) {}
+                              }
+
+                              if (i == 0 || wifiBytes > 0L || mobBytes > 0L) {
+                                  val obj = JSONObject()
+                                  obj.put("date", dateKey)
+                                  obj.put("wifi", wifiBytes)
+                                  obj.put("mobile", mobBytes)
+                                  arr.put(obj)
+                              }
+                          }
+                          historyJsonCache = arr.toString()
+                      } catch (_: Exception) {}
+                  }.start()
               }
 
               private fun isNewerVersion(remoteTag: String, localVer: String): Boolean {
@@ -489,7 +550,12 @@ jobs:
                   setContentView(webView)
                   webView.settings.javaScriptEnabled = true
                   webView.settings.domStorageEnabled = true
-                  webView.webViewClient = WebViewClient()
+                  webView.webViewClient = object : WebViewClient() {
+                      override fun onPageFinished(view: WebView?, url: String?) {
+                          super.onPageFinished(view, url)
+                          load30DayHistory()
+                      }
+                  }
                   webView.setDownloadListener { url, _, _, _, _ ->
                       try {
                           startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
@@ -516,9 +582,15 @@ jobs:
                   }
 
                   checkForAppUpdate()
+                  load30DayHistory()
                   val svc = Intent(this, SpeedMonitorService::class.java)
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svc) else startService(svc)
                   handler.postDelayed(syncRunnable, 1000)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  load30DayHistory()
               }
 
               override fun onDestroy() {
@@ -538,4 +610,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.0.3 NetPulse-SpeedTest.apk --repo "${{ github.repository }}" --title "NetPulse v1.0.3" --notes "Internet Speed Meter style Status Bar Icon, Full-Phone Data Usage, and In-App Auto Update" --latest || gh release upload v1.0.3 NetPulse-SpeedTest.apk --repo "${{ github.repository }}" --clobber
+          gh release create v1.0.4 NetPulse-SpeedTest.apk --repo "${{ github.repository }}" --title "NetPulse v1.0.4" --notes "30-Day Date-wise Mobile & Wi-Fi Data Usage History + Live Speed Status Bar Icon" --latest || gh release upload v1.0.4 NetPulse-SpeedTest.apk --repo "${{ github.repository }}" --clobber
