@@ -1,4 +1,4 @@
-name: Build NetPulse Android APK (v1.0.5)
+name: Build Signed Release NetPulse APK (v1.0.6)
 
 on:
   push:
@@ -21,7 +21,35 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Generate NetPulse v1.0.5 Android Project
+      - name: Prepare Release Signing Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          mkdir -p app
+          KS_PASS="${KEYSTORE_PASSWORD:-NetPulseRelease2026!}"
+          K_ALIAS="${KEY_ALIAS:-netpulse}"
+          K_PASS="${KEY_PASSWORD:-NetPulseRelease2026!}"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > app/netpulse-release.jks
+            echo "Loaded permanent keystore from GitHub Secrets."
+          else
+            keytool -genkeypair -v \
+              -keystore app/netpulse-release.jks \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias "$K_ALIAS" \
+              -storepass "$KS_PASS" \
+              -keypass "$K_PASS" \
+              -dname "CN=NetPulse SpeedTest, OU=Mobile, O=NetPulse, L=Patna, ST=Bihar, C=IN"
+            echo "Generated new release keystore."
+          fi
+          echo "KS_PASS=$KS_PASS" >> $GITHUB_ENV
+          echo "K_ALIAS=$K_ALIAS" >> $GITHUB_ENV
+          echo "K_PASS=$K_PASS" >> $GITHUB_ENV
+
+      - name: Generate NetPulse v1.0.6 Android Project
         run: |
           mkdir -p app/src/main/java/com/netpulse/speedtest
           mkdir -p app/src/main/res/drawable
@@ -73,13 +101,23 @@ jobs:
                   applicationId = "com.netpulse.speedtest"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 6
-                  versionName = "1.0.5"
+                  versionCode = 7
+                  versionName = "1.0.6"
+              }
+
+              signingConfigs {
+                  create("release") {
+                      storeFile = file("netpulse-release.jks")
+                      storePassword = System.getenv("KS_PASS")
+                      keyAlias = System.getenv("K_ALIAS")
+                      keyPassword = System.getenv("K_PASS")
+                  }
               }
 
               buildTypes {
                   release {
                       isMinifyEnabled = false
+                      signingConfig = signingConfigs.getByName("release")
                   }
               }
 
@@ -509,7 +547,7 @@ jobs:
 
               private lateinit var webView: WebView
               private val appUrl = "https://netpulse-speedtest.yadavjkr38.workers.dev/"
-              private val currentVersion = "1.0.5"
+              private val currentVersion = "1.0.6"
               private val releasesApi = "https://api.github.com/repos/Goodklkl/netpulse-android/releases/latest"
               private val fallbackApkUrl = "https://github.com/Goodklkl/netpulse-android/releases/latest/download/NetPulse-SpeedTest.apk"
               private val uiHandler = Handler(Looper.getMainLooper())
@@ -641,4 +679,82 @@ jobs:
                               setRequestProperty("Accept", "application/vnd.github+json")
                           }
                           if (conn.responseCode == 200) {
-                              val body = conn.inputStream.bufferedReader().use { it.readText
+                              val body = conn.inputStream.bufferedReader().use { it.readText() }
+                              val json = JSONObject(body)
+                              val latestTag = json.optString("tag_name", "").removePrefix("v").trim()
+                              var downloadUrl = fallbackApkUrl
+                              val assets = json.optJSONArray("assets")
+                              if (assets != null) {
+                                  for (i in 0 until assets.length()) {
+                                      val asset = assets.getJSONObject(i)
+                                      if (asset.optString("name", "").endsWith(".apk")) {
+                                          downloadUrl = asset.optString("browser_download_url", fallbackApkUrl)
+                                          break
+                                      }
+                                  }
+                              }
+                              if (latestTag.isNotEmpty() && isNewerVersion(latestTag, currentVersion)) {
+                                  runOnUiThread {
+                                      AlertDialog.Builder(this)
+                                          .setTitle("Update Available (v$latestTag)")
+                                          .setMessage("A newer version of NetPulse SpeedTest is ready to download.")
+                                          .setPositiveButton("Update Now") { _, _ ->
+                                              startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)))
+                                          }
+                                          .setNegativeButton("Later", null)
+                                          .show()
+                                  }
+                              }
+                          }
+                      } catch (_: Exception) {}
+                  }.start()
+              }
+
+              private fun isNewerVersion(latest: String, current: String): Boolean {
+                  val l = latest.split(".").map { it.toIntOrNull() ?: 0 }
+                  val c = current.split(".").map { it.toIntOrNull() ?: 0 }
+                  val len = maxOf(l.size, c.size)
+                  for (i in 0 until len) {
+                      val lv = l.getOrElse(i) { 0 }
+                      val cv = c.getOrElse(i) { 0 }
+                      if (lv > cv) return true
+                      if (lv < cv) return false
+                  }
+                  return false
+              }
+
+              private fun startSpeedService() {
+                  val intent = Intent(this, SpeedMonitorService::class.java)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      startForegroundService(intent)
+                  } else {
+                      startService(intent)
+                  }
+              }
+          }
+          INNER_EOF
+
+      - name: Build Signed Release APK
+        run: |
+          gradle wrapper --gradle-version 8.5
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk NetPulse-SpeedTest.apk
+
+      - name: Upload Signed APK & Private Keystore Backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetPulse-Signed-Release-v1.0.6
+          path: |
+            NetPulse-SpeedTest.apk
+            app/netpulse-release.jks
+
+      - name: Publish GitHub Release v1.0.6 (Signed Release APK)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.6
+          name: NetPulse SpeedTest v1.0.6 (Store Release)
+          body: |
+            - Signed Release APK ready for Samsung Galaxy Store, Indus Appstore, Amazon Appstore, Uptodown, and APKPure
+            - Fast always-on Cloudflare Workers URL + Live status-bar speed meter + 30-day data usage history
+          files: NetPulse-SpeedTest.apk
